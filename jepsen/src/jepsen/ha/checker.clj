@@ -82,14 +82,16 @@
   (keep (fn [[i op]] (when (< from i to) op)) indexed-ops))
 
 (defn- fault-spans
-  "[from to] history times for each applied fault: from its nemesis completion
-  to the next heal (open-ended when never healed)."
+  "[from to pattern] for each applied fault: history times from its nemesis
+  completion to the next heal (open-ended when never healed), and the fault's
+  pattern."
   [history]
   (let [nemesis (filter #(= :nemesis (:process %)) history)
         heals (filter fault/healed? nemesis)]
     (for [start (filter fault/applied? nemesis)]
       [(:time start)
-       (or (some #(when (> (:time %) (:time start)) (:time %)) heals) Long/MAX_VALUE)])))
+       (or (some #(when (> (:time %) (:time start)) (:time %)) heals) Long/MAX_VALUE)
+       (or (:pattern start) :unknown)])))
 
 (defn- switchovers
   "One result per logical transition (:index), judged on its final attempt:
@@ -103,8 +105,15 @@
   of OBSERVES.
   :command-ms is the switchover command's own duration from the completion;
   first-target and stable times count from the command start (the invocation
-  when the command never ran) and use only snapshots taken after it."
-  [settled-leader conv history observes calm]
+  when the command never ran) and use only snapshots taken after it.
+  The timings belong to the final attempt. :during-faults lists the patterns
+  of the faults in place at any moment between that attempt's command start
+  and the stable time (or the completion when the transition never settled);
+  empty means the final attempt ran calm, so its timings are comparable with
+  other calm runs. :earlier-faults lists the other faults that were in place
+  between the first attempt's request and the final command, such as the one
+  that made an earlier attempt fail."
+  [settled-leader conv history observes calm spans]
   (let [invokes (positions #(and (= :switch (:f %)) (= :invoke (:type %))) history)
         completions (filter #(and (= :switch (:f %)) (not= :invoke (:type %))) history)]
     (for [[index attempts] (sort-by key (group-by #(get-in % [1 :value :index]) invokes))
@@ -123,6 +132,18 @@
                 after-start (filter #(>= (:time %) start) window)
                 first-target-time (:time (some #(when (settled %) %) after-start))
                 stable-time (:time (first-stable-op (:stable-samples conv) settled after-start))
+                finish (or stable-time (:time completion) start)
+                during-faults (vec (distinct
+                                     (keep (fn [[from to pattern]]
+                                             (when (and (<= from finish) (<= start to))
+                                               pattern))
+                                           spans)))
+                earlier-faults (vec (remove (set during-faults)
+                                            (distinct
+                                              (keep (fn [[from to pattern]]
+                                                      (when (and (<= from start) (<= request-time to))
+                                                        pattern))
+                                                    spans))))
                 calm-after-stable (filter #(and stable-time (>= (:time %) stable-time))
                                           calm-window)]]
       (merge
@@ -130,6 +151,8 @@
          :from from
          :candidate candidate
          :attempts (count attempts)
+         :during-faults during-faults
+         :earlier-faults earlier-faults
          :request-time request-time
          :command-start-time start
          :first-target-time first-target-time
@@ -194,19 +217,71 @@
   [x]
   (if x (str (Math/round (double x)) "ms") "-"))
 
+(defn- median
+  "Median of the non-empty collection XS of numbers."
+  [xs]
+  (let [v (vec (sort xs))
+        n (count v)]
+    (if (odd? n)
+      (v (quot n 2))
+      (/ (+ (v (dec (quot n 2))) (v (quot n 2))) 2.0))))
+
+(defn- stats
+  "\"median 8621ms [8330ms-10452ms]\" for the non-nil numbers in XS, or \"-\"."
+  [xs]
+  (let [xs (remove nil? xs)]
+    (if (seq xs)
+      (str "median " (ms (median xs)) " [" (ms (apply min xs)) "-" (ms (apply max xs)) "]")
+      "-")))
+
+(defn- aggregate-lines
+  "Totals over the whole run. Calm switchovers (no fault in place while they
+  ran) are summarised apart from those that overlapped a fault, because only
+  the calm ones have timings comparable between runs and systems."
+  [switchovers faults]
+  (let [done (filter #(= :ok (:type %)) switchovers)
+        calm (remove (comp seq :during-faults) done)
+        faulted (filter (comp seq :during-faults) done)]
+    (concat
+      (when (seq calm)
+        [(format "summary calm switchovers (%d, %d after an earlier fault): command %s, target %s, stable %s"
+                 (count calm)
+                 (count (filter (comp seq :earlier-faults) calm))
+                 (stats (map :command-ms calm))
+                 (stats (map :first-target-ms calm))
+                 (stats (map :stable-ms calm)))])
+      (when (seq faulted)
+        [(format "summary switchovers during fault (%d): stable %s (%s)"
+                 (count faulted)
+                 (stats (map :stable-ms faulted))
+                 (string/join ", " (map name (distinct (mapcat :during-faults faulted)))))])
+      (when (seq faults)
+        [(format "summary faults (%d of %d recovered): recovery %s"
+                 (count (filter :recovered? faults))
+                 (count faults)
+                 (stats (map :recovery-ms faults)))]))))
+
 (defn summary
   "Human-readable lines about the switchovers, faults and errors in a result."
   [{:keys [switchovers faults errors]}]
   (concat
-    (for [{:keys [index from candidate attempts type error command-ms first-target-ms stable-ms]}
+    (for [{:keys [index from candidate attempts type error command-ms first-target-ms stable-ms
+                  during-faults earlier-faults]}
           switchovers]
-      (format "switch #%d %s -> %s: %s, %d attempt(s), command %s, target %s, stable %s"
+      (format "switch #%d %s -> %s: %s, %d attempt(s), command %s, target %s, stable %s, %s"
               index from candidate (name (or error type :incomplete)) attempts
-              (ms command-ms) (ms first-target-ms) (ms stable-ms)))
+              (ms command-ms) (ms first-target-ms) (ms stable-ms)
+              (cond
+                (seq during-faults)
+                (str "during fault: " (string/join ", " (map name during-faults)))
+                (seq earlier-faults)
+                (str "calm (earlier fault: " (string/join ", " (map name earlier-faults)) ")")
+                :else "calm")))
     (for [{:keys [pattern recovered? recovery-ms]} faults]
       (format "fault %s: %s, recovery %s"
               (some-> pattern name) (if recovered? "recovered" "NOT recovered")
               (ms recovery-ms)))
+    (aggregate-lines switchovers faults)
     (for [{:keys [error index message]} errors]
       (format "error %s%s%s" (some-> error name)
               (if index (str " (switch #" index ")") "")
@@ -226,7 +301,7 @@
             spans (fault-spans history)
             calm (remove (fn [[_ op]] (some (fn [[from to]] (<= from (:time op) to)) spans))
                          observes)
-            switches (vec (switchovers settled-leader (:convergence profile) history observes calm))
+            switches (vec (switchovers settled-leader (:convergence profile) history observes calm spans))
             parts (vec (faults settled-leader (:convergence profile) history observes))
             errors (into (if (and (seq switches) (empty? observes))
                            [{:error :no-observations

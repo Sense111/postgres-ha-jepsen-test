@@ -241,7 +241,7 @@
              :nodes (mapv :ssh-host (:nodes profile))
              :ha-node-config (node-config profile)
              :concurrency (count threads)
-             :logging {:overrides {"jepsen.util" :warn}} ; per-op lines; history.edn has them
+             :logging {:overrides {"jepsen.util" :warn}} 
              :client (client system profile)
              :nemesis (fault/logged (nemesis/partitioner))
              :generator (generator profile)
