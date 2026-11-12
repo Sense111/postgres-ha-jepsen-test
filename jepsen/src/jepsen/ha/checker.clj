@@ -82,16 +82,14 @@
   (keep (fn [[i op]] (when (< from i to) op)) indexed-ops))
 
 (defn- fault-spans
-  "[from to pattern] for each applied fault: history times from its nemesis
-  completion to the next heal (open-ended when never healed), and the fault's
-  pattern."
-  [history]
-  (let [nemesis (filter #(= :nemesis (:process %)) history)
-        heals (filter fault/healed? nemesis)]
-    (for [start (filter fault/applied? nemesis)]
-      [(:time start)
-       (or (some #(when (> (:time %) (:time start)) (:time %)) heals) Long/MAX_VALUE)
-       (or (:pattern start) :unknown)])))
+  "[from to pattern] for each fault in PARTS (the result of `faults`): history
+  times from the fault's nemesis completion until the cluster was settled
+  again after the heal (:disturbed-until), and the fault's pattern. A
+  switchover that starts after the heal but before the cluster settled is
+  still disturbed by the fault."
+  [parts]
+  (for [{:keys [start disturbed-until pattern]} parts]
+    [start disturbed-until (or pattern :unknown)]))
 
 (defn- switchovers
   "One result per logical transition (:index), judged on its final attempt:
@@ -107,10 +105,11 @@
   first-target and stable times count from the command start (the invocation
   when the command never ran) and use only snapshots taken after it.
   The timings belong to the final attempt. :during-faults lists the patterns
-  of the faults in place at any moment between that attempt's command start
+  of the faults that disturbed the cluster (in place, or healed but the cluster
+  not yet settled again) at any moment between that attempt's command start
   and the stable time (or the completion when the transition never settled);
   empty means the final attempt ran calm, so its timings are comparable with
-  other calm runs. :earlier-faults lists the other faults that were in place
+  other calm runs. :earlier-faults lists the other faults that disturbed it
   between the first attempt's request and the final command, such as the one
   that made an earlier attempt fail."
   [settled-leader conv history observes calm spans]
@@ -187,30 +186,45 @@
        :message message})))
 
 (defn- faults
-  "Each applied fault paired with the next heal; recovered when a valid
-  topology is stable within the convergence timeout of the heal and before the
-  next fault :start. :start and :stop are the nemesis completion times
-  (history nanoseconds)."
+  "Each applied fault paired with the next heal, with one of three outcomes.
+  Recovered: a valid topology is stable within the convergence timeout of the
+  heal and before the next fault :start. Interrupted: not recovered, but the
+  next fault :start came less than the convergence timeout after the heal, so
+  the cluster never had its full time; it is neither a failure nor a timing
+  sample. Otherwise it did not recover. :start and :stop are the nemesis
+  completion times (history nanoseconds); :disturbed-until is when the fault
+  stopped affecting the cluster: the time it settled again after the heal, the
+  next fault :start when interrupted, and never (Long/MAX_VALUE) when it did
+  not recover or was not healed."
   [settled-leader conv history observes]
   (let [nemesis (positions #(= :nemesis (:process %)) history)
         starts (filter (fn [[_ op]] (fault/applied? op)) nemesis)
         stops (filter (fn [[_ op]] (fault/healed? op)) nemesis)
-        next-start (fn [j] (or (some (fn [[k op]] (when (and (> k j) (= :start (:f op))) k))
-                                     nemesis)
-                               (count history)))]
+        next-start (fn [j] (some (fn [[k op]] (when (and (> k j) (= :start (:f op))) [k op]))
+                                 nemesis))]
     (for [[i start] starts
           :let [[j stop] (some #(when (> (first %) i) %) stops)
+                [next-index next-op] (when stop (next-start j))
                 stable-op (when stop
                             (first-stable-op (:stable-samples conv)
                                              settled-leader
-                                             (ops-between observes j (next-start j))))
-                recovery-ms (when stop (elapsed-ms (:time stop) (:time stable-op)))]]
+                                             (ops-between observes j (or next-index
+                                                                         (count history)))))
+                recovery-ms (when stop (elapsed-ms (:time stop) (:time stable-op)))
+                recovered? (boolean (and recovery-ms
+                                         (<= recovery-ms (:timeout-ms conv))))
+                interrupted? (boolean (and stop next-op (not recovered?)
+                                           (< (elapsed-ms (:time stop) (:time next-op))
+                                              (:timeout-ms conv))))]]
       {:pattern (:pattern start)
        :start (:time start)
        :stop (:time stop)
-       :recovered? (boolean (and recovery-ms
-                                 (<= recovery-ms (:timeout-ms conv))))
-       :recovery-ms recovery-ms})))
+       :recovered? recovered?
+       :interrupted? interrupted?
+       :recovery-ms recovery-ms
+       :disturbed-until (cond recovered? (:time stable-op)
+                              interrupted? (:time next-op)
+                              :else Long/MAX_VALUE)})))
 
 (defn- ms
   "X milliseconds as \"3912ms\", or \"-\" without a value."
@@ -235,7 +249,7 @@
       "-")))
 
 (defn- aggregate-lines
-  "Totals over the whole run. Calm switchovers (no fault in place while they
+  "Totals over the whole run. Calm switchovers (no fault disturbing the cluster while they
   ran) are summarised apart from those that overlapped a fault, because only
   the calm ones have timings comparable between runs and systems."
   [switchovers faults]
@@ -256,10 +270,11 @@
                  (stats (map :stable-ms faulted))
                  (string/join ", " (map name (distinct (mapcat :during-faults faulted)))))])
       (when (seq faults)
-        [(format "summary faults (%d of %d recovered): recovery %s"
+        [(format "summary faults (%d of %d recovered, %d interrupted): recovery %s"
                  (count (filter :recovered? faults))
                  (count faults)
-                 (stats (map :recovery-ms faults)))]))))
+                 (count (filter :interrupted? faults))
+                 (stats (map :recovery-ms (filter :recovered? faults))))]))))
 
 (defn summary
   "Human-readable lines about the switchovers, faults and errors in a result."
@@ -277,9 +292,12 @@
                 (seq earlier-faults)
                 (str "calm (earlier fault: " (string/join ", " (map name earlier-faults)) ")")
                 :else "calm")))
-    (for [{:keys [pattern recovered? recovery-ms]} faults]
+    (for [{:keys [pattern recovered? interrupted? recovery-ms]} faults]
       (format "fault %s: %s, recovery %s"
-              (some-> pattern name) (if recovered? "recovered" "NOT recovered")
+              (some-> pattern name)
+              (cond recovered? "recovered"
+                    interrupted? "interrupted by the next fault"
+                    :else "NOT recovered")
               (ms recovery-ms)))
     (aggregate-lines switchovers faults)
     (for [{:keys [error index message]} errors]
@@ -290,7 +308,7 @@
 (defn ha-checker
   "Checker over :switch, :observe and fault nemesis ops. Valid when every
   planned transition's final attempt completed :ok and settled, and every
-  fault recovered; :unknown when the history has neither switchovers nor
+  fault recovered or was interrupted by the next fault; :unknown when the history has neither switchovers nor
   observations."
   [profile]
   (reify checker/Checker
@@ -298,11 +316,11 @@
       (let [history (vec history)
             settled-leader (settled-leader-fn profile)
             observes (positions #(and (= :observe (:f %)) (= :ok (:type %))) history)
-            spans (fault-spans history)
+            parts (vec (faults settled-leader (:convergence profile) history observes))
+            spans (fault-spans parts)
             calm (remove (fn [[_ op]] (some (fn [[from to]] (<= from (:time op) to)) spans))
                          observes)
             switches (vec (switchovers settled-leader (:convergence profile) history observes calm spans))
-            parts (vec (faults settled-leader (:convergence profile) history observes))
             errors (into (if (and (seq switches) (empty? observes))
                            [{:error :no-observations
                              :message "switchovers present but no :observe snapshots"}]
@@ -312,7 +330,7 @@
                               :unknown
                               (and (empty? errors)
                                    (every? :valid? switches)
-                                   (every? :recovered? parts)))
+                                   (every? #(or (:recovered? %) (:interrupted? %)) parts)))
                     :switchovers switches
                     :faults parts
                     :errors errors}]

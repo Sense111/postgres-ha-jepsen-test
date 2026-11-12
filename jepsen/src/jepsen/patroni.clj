@@ -184,10 +184,10 @@
   Then heal the network and keep observing for the convergence timeout. Each
   phase starts once every worker is free, so the whole run is bounded by the
   main-phase limit, the ops still in flight (client polls are deadline-bound;
-  a nemesis sleep lasts at most max(duration, 2 * interval)) and the
+  a nemesis sleep lasts at most max(duration, convergence timeout)) and the
   convergence phase."
   [profile]
-  (let [{:keys [cycles duration-seconds interval-seconds] :as nemesis-config}
+  (let [{:keys [cycles duration-seconds] :as nemesis-config}
         (:nemesis profile)
         plan-opts {:transitions (profile/plan-transitions profile)
                    :max-attempts (get-in profile [:switchover :max-attempts])
@@ -204,7 +204,8 @@
                           (cond-> [(gen/on-threads #{(threads :observer)} observe)]
                             nemesis-config
                             (conj (gen/nemesis
-                                    (fault/cycles cycles duration-seconds interval-seconds)))))}))
+                                    (fault/cycles cycles duration-seconds
+                                                  (/ timeout-ms 1000))))))}))
       (gen/nemesis fault/stop)
       (gen/time-limit (/ timeout-ms 1000) (gen/clients observe)))))
 

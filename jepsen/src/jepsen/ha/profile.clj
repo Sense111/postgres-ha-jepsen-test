@@ -62,9 +62,9 @@
 (defn- validate-nemesis! [path nemesis]
   (when (some? nemesis)
     (check-map! path "nemesis" nemesis)
-    (doseq [k [:cycles :duration-seconds :interval-seconds]]
+    (doseq [k [:cycles :duration-seconds]]
       (check-positive-int! path (str "nemesis." (name k)) k (get nemesis k)))
-    (select-keys nemesis [:cycles :duration-seconds :interval-seconds])))
+    (select-keys nemesis [:cycles :duration-seconds])))
 
 (defn- validate-switchover! [path switchover]
   (when (some? switchover)
@@ -121,8 +121,6 @@
     (fail path "the YAML document must contain a mapping" {}))
   (when-not (and (sequential? (:nodes profile)) (<= 2 (count (:nodes profile))))
     (fail path "`nodes` must contain at least two nodes" {}))
-  (when (contains? profile :topology)
-    (fail path "`topology` is not supported: the expected topology is derived from `nodes`" {}))
   (let [nodes (mapv #(validate-node! path %) (:nodes profile))
         ids (mapv :id nodes)]
     (doseq [field [:id :ssh-host]]

@@ -56,14 +56,21 @@
         done))
     (teardown! [_ test] (nemesis/teardown! nem test))))
 
+(defn pause-seconds
+  "A random pause before a partition: between 0 and MAX-SECONDS."
+  [max-seconds]
+  (* max-seconds (rand)))
+
 (defn cycles
-  "Nemesis generator for CYCLES partitions: sleep a random 1-2x
-  INTERVAL-SECONDS, partition with a random pattern, hold for
-  DURATION-SECONDS, heal."
-  [cycles duration-seconds interval-seconds]
+  "Nemesis generator for CYCLES partitions: sleep a random time between 0 and
+  MAX-PAUSE-SECONDS, partition with a random pattern, hold for
+  DURATION-SECONDS, heal. A pause shorter than the cluster needs to recover
+  lets the next partition cut in; the checker reports that fault as
+  interrupted rather than failed."
+  [cycles duration-seconds max-pause-seconds]
   (let [patterns (vec (keys grudges))]
     (mapcat (fn [_]
-              [(generator/sleep (+ interval-seconds (* interval-seconds (rand))))
+              [(generator/sleep (pause-seconds max-pause-seconds))
                (start (rand-nth patterns))
                (generator/sleep duration-seconds)
                stop])
