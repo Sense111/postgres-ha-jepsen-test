@@ -1,0 +1,20 @@
+# 3 nodes, full mesh, only network partitions
+
+switchover:
+  max-attempts: 3
+  pause-seconds: 60
+
+nemesis:
+  cycles: 6
+  duration-seconds: 60
+
+nodes:
+  - {id: node-a, ssh-host: patroni1}
+  - {id: node-b, ssh-host: patroni2}
+  - {id: node-c, ssh-host: patroni3}
+
+patroni:
+  nodes:
+    node-a: {rest-api: "http://patroni1:8008"}
+    node-b: {rest-api: "http://patroni2:8008"}
+    node-c: {rest-api: "http://patroni3:8008"}

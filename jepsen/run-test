@@ -72,8 +72,9 @@ mkdir -p /root/.ssh
 touch /root/.ssh/known_hosts
 chmod 600 /root/.ssh/known_hosts
 
-for n in 1 2 3; do
-    ssh-keyscan -t rsa "patroni$n" "etcd$n" >> /root/.ssh/known_hosts 2>/dev/null
+# Hosts of the larger profiles may not exist; ssh-keyscan then exits non-zero.
+for n in 1 2 3 4 5; do
+    ssh-keyscan -t rsa "patroni$n" "etcd$n" >> /root/.ssh/known_hosts 2>/dev/null || true
 done
 
 cd "$script_dir"

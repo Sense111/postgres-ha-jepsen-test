@@ -61,3 +61,18 @@ services:
     <<: *patroni
     container_name: jepsen-patroni3
     hostname: patroni3
+
+  # Extra Patroni nodes, started only for the larger test profiles:
+  # COMPOSE_PROFILES=four-nodes adds patroni4, COMPOSE_PROFILES=five-nodes adds
+  # patroni4 and patroni5. The set must match the nodes of the test profile.
+  patroni4:
+    <<: *patroni
+    profiles: [four-nodes, five-nodes]
+    container_name: jepsen-patroni4
+    hostname: patroni4
+
+  patroni5:
+    <<: *patroni
+    profiles: [five-nodes]
+    container_name: jepsen-patroni5
+    hostname: patroni5

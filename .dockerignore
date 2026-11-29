@@ -1,0 +1,6 @@
+# Test results and build outputs: not part of the image. Without this every run
+# changes the build context and rebuilds the heavy test layer.
+jepsen/store
+jepsen/target
+jepsen/.lein-failures
+store*

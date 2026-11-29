@@ -185,6 +185,104 @@
        :final-error error
        :message message})))
 
+(defn- reachable-leaders
+  "The leaders reported by the reachable nodes of OBSERVATIONS, ignoring the
+  view of node SKIP."
+  [observations skip]
+  (set (keep :leader (remove #(or (not (:reachable? %)) (= skip (:node %)))
+                             observations))))
+
+(defn- fault-window
+  "The :observe ops that count for the fault applied at history index I: after
+  it, before the next fault starts (WINDOW-END, a history index), and until
+  the fault ends, or the convergence timeout after it began if that is later.
+  With AFTER-HEAL? until the convergence timeout after the fault ended instead,
+  so that a leader returning right after the heal is still seen."
+  [conv observes i start stop window-end after-heal?]
+  (let [timeout (util/ms->nanos (:timeout-ms conv))
+        deadline (when stop (if after-heal?
+                              (+ (:time stop) timeout)
+                              (max (:time stop) (+ (:time start) timeout))))]
+    (cond->> (ops-between observes i window-end)
+      deadline (filter #(<= (:time %) deadline)))))
+
+(defn- leaderless?
+  "True for an :observe op in which the reachable nodes all report no leader."
+  [op]
+  (let [reachable (filter :reachable? (get-in op [:value :observations]))]
+    (boolean (and (seq reachable) (every? (comp nil? :leader) reachable)))))
+
+(defn- no-leader
+  "The first stretch of at least :stable-samples snapshots in a row in WINDOW
+  (the fault's :observe ops) where no reachable node saw a leader: the cluster
+  could not take writes. {:no-leader-ms from the first such snapshot to the
+  first one with a leader again, :no-leader-open? true when the window ended
+  first (the time is then a lower bound)}, or nil when there was no such
+  stretch."
+  [conv window]
+  (let [groups (vec (partition-by leaderless? window))]
+    (some (fn [[k group]]
+            (when (and (leaderless? (first group))
+                       (>= (count group) (:stable-samples conv)))
+              (let [next-group (get groups (inc k))]
+                {:no-leader-ms (elapsed-ms (:time (first group))
+                                           (:time (first (or next-group [(last group)]))))
+                 :no-leader-open? (nil? next-group)})))
+          (map-indexed vector groups))))
+
+(defn- failover
+  "Failover caused by the fault that was applied at history index I: the leader
+  before it (the one every reachable node reported in the last snapshot) was
+  replaced by another node that the nodes other than the old leader agree on
+  for :stable-samples snapshots in a row. Only snapshots until the next fault
+  starts (WINDOW-END, a history index) and until the fault ends, or the
+  convergence timeout after it began if that is later, count; a node that a
+  planned switchover began to switch to after the heal is the plan's doing,
+  not the fault's. {:failover-ms from the fault to the stable new leader,
+  :failover-from, :failover-to}, or nil when the leader did not change. When a
+  planned switchover to the new leader was already invoked, :failover-switch
+  is its index: the snapshots cannot tell which of the two changed the leader,
+  and a fault that paused the leader usually spoils such a switchover anyway,
+  so the failover is reported with that note instead of being dropped."
+  [conv history observes i start stop window-end]
+  (let [old-leaders (reachable-leaders
+                      (get-in (last (ops-between observes -1 i)) [:value :observations])
+                      nil)
+        old (when (= 1 (count old-leaders)) (first old-leaders))
+        after-heal (set (keep-indexed
+                          (fn [k op]
+                            (when (and stop
+                                       (< i k window-end)
+                                       (= :switch (:f op))
+                                       (= :invoke (:type op))
+                                       (> (:time op) (:time stop)))
+                              (get-in op [:value :candidate])))
+                          history))
+        new-leader (fn [op]
+                     (let [leaders (reachable-leaders (get-in op [:value :observations]) old)
+                           leader (first leaders)]
+                       (when (and (= 1 (count leaders))
+                                  (not= old leader)
+                                  (not (after-heal leader)))
+                         leader)))
+        window (fault-window conv observes i start stop window-end false)
+        stable-op (when old (first-stable-op (:stable-samples conv) new-leader window))
+        leader (some-> stable-op new-leader)
+        switch (when stable-op
+                 (some (fn [[k op]]
+                         (when (and (< i k window-end)
+                                    (= :switch (:f op))
+                                    (= :invoke (:type op))
+                                    (= leader (get-in op [:value :candidate]))
+                                    (<= (:time op) (:time stable-op)))
+                           (get-in op [:value :index])))
+                       (positions (constantly true) history)))]
+    (when stable-op
+      (cond-> {:failover-ms (elapsed-ms (:time start) (:time stable-op))
+               :failover-from old
+               :failover-to leader}
+        switch (assoc :failover-switch switch)))))
+
 (defn- faults
   "Each applied fault paired with the next heal, with one of three outcomes.
   Recovered: a valid topology is stable within the convergence timeout of the
@@ -195,7 +293,10 @@
   completion times (history nanoseconds); :disturbed-until is when the fault
   stopped affecting the cluster: the time it settled again after the heal, the
   next fault :start when interrupted, and never (Long/MAX_VALUE) when it did
-  not recover or was not healed."
+  not recover or was not healed. A fault that made the cluster elect another
+  leader also carries :failover-ms, :failover-from and :failover-to (see
+  `failover`), and one during which no node saw a leader for a while carries
+  :no-leader-ms and :no-leader-open? (see `no-leader`)."
   [settled-leader conv history observes]
   (let [nemesis (positions #(= :nemesis (:process %)) history)
         starts (filter (fn [[_ op]] (fault/applied? op)) nemesis)
@@ -216,15 +317,19 @@
                 interrupted? (boolean (and stop next-op (not recovered?)
                                            (< (elapsed-ms (:time stop) (:time next-op))
                                               (:timeout-ms conv))))]]
-      {:pattern (:pattern start)
-       :start (:time start)
-       :stop (:time stop)
-       :recovered? recovered?
-       :interrupted? interrupted?
-       :recovery-ms recovery-ms
-       :disturbed-until (cond recovered? (:time stable-op)
-                              interrupted? (:time next-op)
-                              :else Long/MAX_VALUE)})))
+      (merge
+        {:pattern (:pattern start)
+         :start (:time start)
+         :stop (:time stop)
+         :recovered? recovered?
+         :interrupted? interrupted?
+         :recovery-ms recovery-ms
+         :disturbed-until (cond recovered? (:time stable-op)
+                                interrupted? (:time next-op)
+                                :else Long/MAX_VALUE)}
+        (failover conv history observes i start stop (or next-index (count history)))
+        (no-leader conv (fault-window conv observes i start stop
+                                      (or next-index (count history)) true))))))
 
 (defn- ms
   "X milliseconds as \"3912ms\", or \"-\" without a value."
@@ -274,7 +379,23 @@
                  (count (filter :recovered? faults))
                  (count faults)
                  (count (filter :interrupted? faults))
-                 (stats (map :recovery-ms (filter :recovered? faults))))]))))
+                 (stats (map :recovery-ms (filter :recovered? faults))))])
+      (when-let [gaps (seq (filter :no-leader-ms faults))]
+        [(format "summary no leader (%d of %d faults%s): no leader %s"
+                 (count gaps)
+                 (count faults)
+                 (if-let [n (seq (filter :no-leader-open? gaps))]
+                   (str ", " (count n) " still without a leader when the window ended")
+                   "")
+                 (stats (map :no-leader-ms gaps)))])
+      (when-let [failovers (seq (filter :failover-ms faults))]
+        [(format "summary failovers (%d of %d faults%s): failover %s"
+                 (count failovers)
+                 (count faults)
+                 (if-let [n (seq (filter :failover-switch failovers))]
+                   (str ", " (count n) " with a planned switchover under way")
+                   "")
+                 (stats (map :failover-ms failovers)))]))))
 
 (defn summary
   "Human-readable lines about the switchovers, faults and errors in a result."
@@ -292,12 +413,23 @@
                 (seq earlier-faults)
                 (str "calm (earlier fault: " (string/join ", " (map name earlier-faults)) ")")
                 :else "calm")))
-    (for [{:keys [pattern recovered? interrupted? recovery-ms]} faults]
-      (format "fault %s: %s, recovery %s"
+    (for [{:keys [pattern recovered? interrupted? recovery-ms
+                  failover-ms failover-from failover-to failover-switch
+                  no-leader-ms no-leader-open?]} faults]
+      (format "fault %s: %s%s%s, recovery %s"
               (some-> pattern name)
               (cond recovered? "recovered"
                     interrupted? "interrupted by the next fault"
                     :else "NOT recovered")
+              (if failover-ms
+                (format ", failover %s (%s -> %s%s)" (ms failover-ms) failover-from failover-to
+                        (if failover-switch
+                          (str ", planned switchover #" failover-switch " was under way")
+                          ""))
+                "")
+              (if no-leader-ms
+                (str ", no leader " (when no-leader-open? ">") (ms no-leader-ms))
+                "")
               (ms recovery-ms)))
     (aggregate-lines switchovers faults)
     (for [{:keys [error index message]} errors]

@@ -1,11 +1,10 @@
 (ns jepsen.patroni
-  "Jepsen test for Patroni: planned switchovers under network partitions,
+  "Jepsen test for Patroni: planned switchovers under network partitions and Postgres faults,
   checked against the observed topology."
   (:require [clojure.tools.logging :refer [info]]
             [jepsen [checker :as checker]
                     [client :as client]
                     [generator :as gen]
-                    [nemesis :as nemesis]
                     [tests :as tests]]
             [jepsen.cli :as cli]
             [jepsen.util :as util]
@@ -61,44 +60,93 @@
   (let [leaders (set (map :leader (filter :reachable? observations)))]
     (when (= 1 (count leaders)) (first leaders))))
 
+(defn- await-ready
+  "Poll until the candidate of TRANSITION may be switched to (patroni/ready?):
+  {:done readiness}, or {:timeout last-readiness}."
+  [system test conv transition]
+  (poll conv nil (fn [_]
+                   (let [r (patroni/ready? system test transition)]
+                     (if (:ready? r) {:done r} {:state r})))))
+
+(defn- leader-seen-by-others
+  "The leader the reachable nodes other than NODE agree on, if they do."
+  [observations node]
+  (let [leaders (set (keep :leader (filter #(and (:reachable? %) (not= node (:node %)))
+                                           observations)))]
+    (when (= 1 (count leaders)) (first leaders))))
+
+(defn- restore-leader!
+  "A planned transition starts from the leader the plan expects, FROM. When a
+  fault made the cluster elect another leader (a paused Postgres on the leader
+  is replaced), switch back to FROM first, waiting until it may lead again and
+  until its topology is stable. nil when FROM leads (or the leader cannot be
+  told), {:restored-from leader} when it was switched back, {:error
+  :leader-restore-failed :message ...} when it could not be; that error is
+  retried like a failed command."
+  [system profile test from]
+  (let [conv (:convergence profile)
+        others #(leader-seen-by-others % from)]
+    (when-not (= from (others (observe-all system test)))
+      (let [current (:done (await-stable system test conv others))]
+        (when (and current (not= current from))
+          (info (format "leader is %s, not %s: switching back first" current from))
+          (let [failed (fn [message] {:error :leader-restore-failed
+                                      :restored-from current
+                                      :message message})]
+            (if-not (:done (await-ready system test conv {:candidate from}))
+              (failed (str from " was not ready to lead again"))
+              (let [result (patroni/switchover! system test {:from current :candidate from})
+                    expected (profile/expected-topology profile from)]
+                (if (:done (await-stable system test conv
+                                         #(when (ha-checker/snapshot-matches-topology?
+                                                  expected %)
+                                            :restored)))
+                  {:restored-from current}
+                  (failed (or (:message result)
+                              (str "the cluster did not settle on " from))))))))))))
+
 (defn- switch!
-  "Run one planned transition: wait until the candidate is ready, issue the
-  switchover, then wait until the target or the source topology is stable.
-  The command's start (relative ns) and duration go into the value as
-  :command-start and :command-ms. A command that failed or timed out still
-  counts when the candidate is the leader afterwards. Only :ok advances the
-  plan; the errors in plan/retryable-errors (:candidate-not-ready,
-  :switchover-command-failed, :transition-returned-to-source) let it retry."
+  "Run one planned transition: make sure its source leads (restore-leader!),
+  wait until the candidate is ready, issue the switchover, then wait until the
+  target or the source topology is stable. The command's start (relative ns)
+  and duration go into the value as :command-start and :command-ms. A command
+  that failed or timed out still counts when the candidate is the leader
+  afterwards. Only :ok advances the plan; the errors in plan/retryable-errors
+  (:candidate-not-ready, :switchover-command-failed,
+  :transition-returned-to-source, :leader-restore-failed) let it retry."
   [system profile test {{:keys [from candidate] :as transition} :value :as op}]
   (let [conv (:convergence profile)
+        restored (restore-leader! system profile test from)
         complete (fn [type result]
                    (info (format "switch #%d %s -> %s, attempt %d: %s"
                                  (:index transition) from candidate (:attempt transition)
                                  (if (= :ok type) "ok" (name (:error result)))))
-                   (assoc op :type type :value (merge transition result)))
-        readiness (poll conv nil (fn [_]
-                              (let [r (patroni/ready? system test transition)]
-                                (if (:ready? r) {:done r} {:state r}))))]
-    (if-not (:done readiness)
-      (complete :info {:error :candidate-not-ready :readiness (:timeout readiness)})
-      (let [start (util/relative-time-nanos)
-            result (assoc (patroni/switchover! system test transition)
-                          :command-start start
-                          :command-ms (/ (- (util/relative-time-nanos) start) 1e6))
-            target (profile/expected-topology profile candidate)
-            source (profile/expected-topology profile from)]
-        (if (and (:error result)
-                 (not= candidate (sole-leader (observe-all system test))))
-          (complete :info result)
-          ;; A command that failed or timed out may still have switched the
-          ;; leader; if the candidate leads, judge the topology as usual.
-          (case (:done (await-stable
-                         system test conv
-                         #(cond (ha-checker/snapshot-matches-topology? target %) :target
-                                (ha-checker/snapshot-matches-topology? source %) :source)))
-            :target (complete :ok (dissoc result :error))
-            :source (complete :info (assoc result :error :transition-returned-to-source))
-            (complete :info (assoc result :error :convergence-timeout))))))))
+                   (assoc op :type type
+                          :value (merge transition (select-keys restored [:restored-from])
+                                        result)))]
+    (if (:error restored)
+      (complete :info restored)
+      (let [readiness (await-ready system test conv transition)]
+        (if-not (:done readiness)
+          (complete :info {:error :candidate-not-ready :readiness (:timeout readiness)})
+          (let [start (util/relative-time-nanos)
+                result (assoc (patroni/switchover! system test transition)
+                              :command-start start
+                              :command-ms (/ (- (util/relative-time-nanos) start) 1e6))
+                target (profile/expected-topology profile candidate)
+                source (profile/expected-topology profile from)]
+            (if (and (:error result)
+                     (not= candidate (sole-leader (observe-all system test))))
+              (complete :info result)
+              ;; A command that failed or timed out may still have switched the
+              ;; leader; if the candidate leads, judge the topology as usual.
+              (case (:done (await-stable
+                             system test conv
+                             #(cond (ha-checker/snapshot-matches-topology? target %) :target
+                                    (ha-checker/snapshot-matches-topology? source %) :source)))
+                :target (complete :ok (dissoc result :error))
+                :source (complete :info (assoc result :error :transition-returned-to-source))
+                (complete :info (assoc result :error :convergence-timeout))))))))))
 
 (defn client
   "Client for :observe (snapshot of every node), :leader (the initial stable
@@ -160,8 +208,9 @@
 (defn- time-limit-seconds
   "Generous bound on the main phase: initial leader discovery; for every
   attempt of every transition, the readiness and convergence waits (up to the
-  convergence timeout each), the command allowance and a wait for a partition
-  to heal; the pauses between transitions."
+  convergence timeout each, twice when the leader has to be restored first),
+  the command allowances and a wait for a fault to end; the pauses between
+  transitions."
   [profile]
   (let [timeout (/ (get-in profile [:convergence :timeout-ms]) 1000)
         duration (get-in profile [:nemesis :duration-seconds] 0)
@@ -169,7 +218,7 @@
         attempts (get-in profile [:switchover :max-attempts])
         pause (get-in profile [:switchover :pause-seconds])]
     (+ timeout
-       (* transitions attempts (+ (* 2 timeout) command-allowance-seconds duration))
+       (* transitions attempts (+ (* 4 timeout) (* 2 command-allowance-seconds) duration))
        (* transitions pause))))
 
 (defn generator
@@ -187,7 +236,7 @@
   a nemesis sleep lasts at most max(duration, convergence timeout)) and the
   convergence phase."
   [profile]
-  (let [{:keys [cycles duration-seconds] :as nemesis-config}
+  (let [{:keys [cycles duration-seconds faults] :as nemesis-config}
         (:nemesis profile)
         plan-opts {:transitions (profile/plan-transitions profile)
                    :max-attempts (get-in profile [:switchover :max-attempts])
@@ -204,7 +253,8 @@
                           (cond-> [(gen/on-threads #{(threads :observer)} observe)]
                             nemesis-config
                             (conj (gen/nemesis
-                                    (fault/cycles cycles duration-seconds
+                                    (fault/cycles (or faults fault/partition-patterns)
+                                                  cycles duration-seconds
                                                   (/ timeout-ms 1000))))))}))
       (gen/nemesis fault/stop)
       (gen/time-limit (/ timeout-ms 1000) (gen/clients observe)))))
@@ -228,6 +278,17 @@
      :command-timeout-seconds (get-in profile [:patroni :command-timeout-seconds]
                                       patroni/default-command-timeout-seconds)}))
 
+(defn- leader-host
+  "The :ssh-host of the node that is Postgres primary now, found by asking
+  each node's REST API, or nil when none answers as primary."
+  [system test]
+  (some (fn [node]
+          (let [observation (patroni/observe system test node)]
+            (when (and (:reachable? observation)
+                       (= :primary (:postgres-role observation)))
+              (get-in test [:ha-node-config node :ssh-host]))))
+        (patroni/node-ids test)))
+
 (defn patroni-test
   "Jepsen test map for the cluster described by PROFILE, on top of the CLI
   OPTIONS. The cluster is provisioned outside Jepsen, so the DB, OS, network
@@ -242,9 +303,9 @@
              :nodes (mapv :ssh-host (:nodes profile))
              :ha-node-config (node-config profile)
              :concurrency (count threads)
-             :logging {:overrides {"jepsen.util" :warn}} 
+             :logging {:overrides {"jepsen.util" :warn}}
              :client (client system profile)
-             :nemesis (fault/logged (nemesis/partitioner))
+             :nemesis (fault/logged (fault/faults-nemesis #(leader-host system %)))
              :generator (generator profile)
              :checker (checker/compose
                         {:ha (ha-checker/ha-checker profile)

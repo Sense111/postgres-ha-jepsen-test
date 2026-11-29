@@ -1,0 +1,38 @@
+# 5 nodes in a ring, 10 transitions
+# Run: COMPOSE_PROFILES=five-nodes ./run-test --profile profiles/series-ring-5.yaml
+
+switchover:
+  max-attempts: 3
+  pause-seconds: 20
+
+nemesis:
+  cycles: 5
+  duration-seconds: 60
+  faults:
+    - random-node
+    - random-halves
+    - majorities-ring
+    - pause-postgres
+    - kill-postgres
+
+connectivity:
+  - [node-a, node-b]
+  - [node-b, node-c]
+  - [node-c, node-d]
+  - [node-d, node-e]
+  - [node-e, node-a]
+
+nodes:
+  - {id: node-a, ssh-host: patroni1}
+  - {id: node-b, ssh-host: patroni2}
+  - {id: node-c, ssh-host: patroni3}
+  - {id: node-d, ssh-host: patroni4}
+  - {id: node-e, ssh-host: patroni5}
+
+patroni:
+  nodes:
+    node-a: {rest-api: "http://patroni1:8008"}
+    node-b: {rest-api: "http://patroni2:8008"}
+    node-c: {rest-api: "http://patroni3:8008"}
+    node-d: {rest-api: "http://patroni4:8008"}
+    node-e: {rest-api: "http://patroni5:8008"}

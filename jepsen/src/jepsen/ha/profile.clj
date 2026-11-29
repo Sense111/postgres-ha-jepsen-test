@@ -7,6 +7,7 @@
   (:require [clj-yaml.core :as yaml]
             [clojure.java.io :as io]
             [clojure.string :as string]
+            [jepsen.ha.fault :as fault]
             [jepsen.ha.plan :as plan]))
 
 (def default-profile-path "profiles/default.yaml")
@@ -59,12 +60,27 @@
      :stable-samples stable-samples
      :timeout-ms (* 1000 timeout-seconds)}))
 
+(defn- validate-faults!
+  "The `nemesis.faults` list as keywords: a non-empty list of known patterns."
+  [path faults]
+  (when-not (and (sequential? faults) (seq faults))
+    (fail path "`nemesis.faults` must be a non-empty list" {:value faults}))
+  (let [patterns (mapv keyword faults)]
+    (doseq [pattern patterns]
+      (when-not (contains? (set fault/patterns) pattern)
+        (fail path (str "`nemesis.faults` has an unknown fault `" (name pattern)
+                        "`; known: " (string/join ", " (map name fault/patterns)))
+              {:fault pattern})))
+    (vec (distinct patterns))))
+
 (defn- validate-nemesis! [path nemesis]
   (when (some? nemesis)
     (check-map! path "nemesis" nemesis)
     (doseq [k [:cycles :duration-seconds]]
       (check-positive-int! path (str "nemesis." (name k)) k (get nemesis k)))
-    (select-keys nemesis [:cycles :duration-seconds])))
+    (cond-> (select-keys nemesis [:cycles :duration-seconds])
+      (some? (:faults nemesis))
+      (assoc :faults (validate-faults! path (:faults nemesis))))))
 
 (defn- validate-switchover! [path switchover]
   (when (some? switchover)

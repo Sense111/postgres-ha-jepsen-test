@@ -1,16 +1,27 @@
+# Default profile for the local three-node Patroni setup.
+# For another environment, copy this file and update addresses and node names.
 
 switchover:
   max-attempts: 3
   pause-seconds: 60
 
+# How long the harness waits for the cluster to settle (these are the defaults).
 convergence:
   poll-interval-seconds: 1
   stable-samples: 3
   timeout-seconds: 60
 
+# Each cycle applies one random fault from `faults`: a network partition, or a
+# pause / kill of the leader's Postgres. Without `faults` only the partitions run.
 nemesis:
   cycles: 6
   duration-seconds: 60
+  faults:
+    - random-node
+    - random-halves
+    - majorities-ring
+    - pause-postgres
+    - kill-postgres
 
 nodes:
   - id: node-a

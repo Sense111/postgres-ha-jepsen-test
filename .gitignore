@@ -4,3 +4,8 @@ target/
 .nrepl-port
 .clj-kondo/
 .lsp/
+# Results of the runs, as run-test copies them
+store-*/
+jepsen/store/
+jepsen/target/
+jepsen/.lein-failures
