@@ -1,0 +1,29 @@
+# 4 nodes, full mesh, 12 transitions
+# Run: COMPOSE_PROFILES=four-nodes ./run-test --profile profiles/series-full-4.yaml
+
+switchover:
+  max-attempts: 3
+  pause-seconds: 20
+
+nemesis:
+  cycles: 6
+  duration-seconds: 60
+  faults:
+    - random-node
+    - random-halves
+    - majorities-ring
+    - pause-postgres
+    - kill-postgres
+
+nodes:
+  - {id: node-a, ssh-host: patroni1}
+  - {id: node-b, ssh-host: patroni2}
+  - {id: node-c, ssh-host: patroni3}
+  - {id: node-d, ssh-host: patroni4}
+
+patroni:
+  nodes:
+    node-a: {rest-api: "http://patroni1:8008"}
+    node-b: {rest-api: "http://patroni2:8008"}
+    node-c: {rest-api: "http://patroni3:8008"}
+    node-d: {rest-api: "http://patroni4:8008"}

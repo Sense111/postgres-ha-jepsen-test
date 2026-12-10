@@ -1,0 +1,78 @@
+networks:
+  jepsen:
+
+services:
+  test: &test
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: jepsen
+    networks: [ jepsen ]
+    environment: &env
+      ETCDCTL_ENDPOINTS: http://etcd1:2379,http://etcd2:2379,http://etcd3:2379
+      PATRONI_RESTAPI_USERNAME: ${PATRONI_RESTAPI_USERNAME:-admin}
+      PATRONI_RESTAPI_PASSWORD: ${PATRONI_RESTAPI_PASSWORD:-admin}
+      JEPSEN_SSH_PRIVATE_KEY: ${JEPSEN_SSH_PRIVATE_KEY:-/root/.ssh/id_rsa}
+    container_name: jepsen-test
+    hostname: test
+
+  etcd1: &etcd
+    <<: *test
+    build:
+      target: etcd
+    image: jepsen-etcd:latest
+    privileged: true
+    environment:
+      ETCD_INITIAL_CLUSTER: etcd1=http://etcd1:2380,etcd2=http://etcd2:2380,etcd3=http://etcd3:2380
+      ETCD_INITIAL_CLUSTER_TOKEN: jepsen
+      ETCD_UNSUPPORTED_ARCH: arm64
+    container_name: jepsen-etcd1
+    hostname: etcd1
+
+  etcd2:
+    <<: *etcd
+    container_name: jepsen-etcd2
+    hostname: etcd2
+
+  etcd3:
+    <<: *etcd
+    container_name: jepsen-etcd3
+    hostname: etcd3
+
+  patroni1: &patroni
+    <<: *test
+    build:
+      target: patroni
+    image: jepsen-patroni:latest
+    privileged: true
+    environment:
+      <<: *env
+      PATRONI_ETCD3_HOSTS: "'etcd1:2379','etcd2:2379','etcd3:2379'"
+      PATRONI_SCOPE: jepsen
+    container_name: jepsen-patroni1
+    hostname: patroni1
+
+  patroni2:
+    <<: *patroni
+    hostname: patroni2
+    container_name: jepsen-patroni2
+
+  patroni3:
+    <<: *patroni
+    container_name: jepsen-patroni3
+    hostname: patroni3
+
+  # Extra Patroni nodes, started only for the larger test profiles:
+  # COMPOSE_PROFILES=four-nodes adds patroni4, COMPOSE_PROFILES=five-nodes adds
+  # patroni4 and patroni5. The set must match the nodes of the test profile.
+  patroni4:
+    <<: *patroni
+    profiles: [four-nodes, five-nodes]
+    container_name: jepsen-patroni4
+    hostname: patroni4
+
+  patroni5:
+    <<: *patroni
+    profiles: [five-nodes]
+    container_name: jepsen-patroni5
+    hostname: patroni5

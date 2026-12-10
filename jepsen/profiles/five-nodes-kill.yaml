@@ -1,0 +1,27 @@
+# Five-node cluster where every fault is a kill of the leader's Postgres.
+# Run: COMPOSE_PROFILES=five-nodes ./run-test --profile profiles/five-nodes-kill.yaml
+
+switchover:
+  max-attempts: 3
+  pause-seconds: 20
+
+nemesis:
+  cycles: 8
+  duration-seconds: 60
+  faults:
+    - kill-postgres
+
+nodes:
+  - {id: node-a, ssh-host: patroni1}
+  - {id: node-b, ssh-host: patroni2}
+  - {id: node-c, ssh-host: patroni3}
+  - {id: node-d, ssh-host: patroni4}
+  - {id: node-e, ssh-host: patroni5}
+
+patroni:
+  nodes:
+    node-a: {rest-api: "http://patroni1:8008"}
+    node-b: {rest-api: "http://patroni2:8008"}
+    node-c: {rest-api: "http://patroni3:8008"}
+    node-d: {rest-api: "http://patroni4:8008"}
+    node-e: {rest-api: "http://patroni5:8008"}
